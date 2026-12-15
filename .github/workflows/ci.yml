@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  opa-and-regal:
+    runs-on: ubuntu-latest
+    env:
+      OPA_VERSION: v1.23.2
+      OPA_SHA256: 287fd4055e516c612d6beaf04d29413cdea2c3bcbac57d8e0b385f83ec025c5b
+      REGAL_VERSION: v0.43.0
+      REGAL_SHA256: 5e7d030064e307d54e6ffa3d85b8d9052d3d40b7afa10262c86c886f8a76559d
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install and verify OPA and Regal
+        run: |
+          set -euo pipefail
+          BIN_DIR="${RUNNER_TEMP}/bin"
+          mkdir -p "${BIN_DIR}"
+
+          curl -fsSL -o "${BIN_DIR}/opa" \
+            "https://github.com/open-policy-agent/opa/releases/download/${OPA_VERSION}/opa_linux_amd64_static"
+          echo "${OPA_SHA256}  ${BIN_DIR}/opa" | sha256sum -c -
+          chmod +x "${BIN_DIR}/opa"
+
+          curl -fsSL -o "${BIN_DIR}/regal" \
+            "https://github.com/open-policy-agent/regal/releases/download/${REGAL_VERSION}/regal_Linux_x86_64"
+          echo "${REGAL_SHA256}  ${BIN_DIR}/regal" | sha256sum -c -
+          chmod +x "${BIN_DIR}/regal"
+
+          echo "${BIN_DIR}" >> "${GITHUB_PATH}"
+          "${BIN_DIR}/opa" version
+          "${BIN_DIR}/regal" version
+
+      - name: Check Rego formatting
+        run: opa fmt --fail --list policies tests
+
+      - name: Strict Rego compilation check
+        run: opa check --strict policies tests
+
+      - name: Run OPA unit, security, and conformance tests
+        run: opa test -v policies tests
+
+      - name: Verify full structural parity of Rego fixtures with contract.json
+        run: |
+          opa eval --fail -d policies -d tests '
+            data.paymos.fixtures.base_url == data.fixtures.base_url
+            data.paymos.fixtures.resources == data.fixtures.resources
+            data.paymos.fixtures.post_signing == data.fixtures.vectors.post_signing
+            data.paymos.fixtures.post_empty_body_signing == data.fixtures.vectors.post_empty_body_signing
+            data.paymos.fixtures.query_signing_vector == data.fixtures.vectors.get_query_signing
+            data.paymos.fixtures.webhook_vector == data.fixtures.vectors.webhook
+            data.paymos.fixtures.ton_secret == data.fixtures.vectors.ton_webhooks.secret
+            data.paymos.fixtures.ton_now == data.fixtures.vectors.ton_webhooks.now
+            count(data.paymos.fixtures.ton_vectors) == count(data.fixtures.vectors.ton_webhooks.vectors)
+            every v in data.fixtures.vectors.ton_webhooks.vectors {
+              data.paymos.fixtures.ton_vectors[v.name] == v
+            }
+            every name, req in data.paymos.fixtures.invoice_create_requests {
+              req.method == data.fixtures.vectors.invoices[name].method
+              req.path == data.fixtures.vectors.invoices[name].path
+              req.body == data.fixtures.vectors.invoices[name].body
+            }
+            data.paymos.fixtures.invoice_payment_urls == [
+              data.fixtures.vectors.invoices.create_single_product.response.payment_url,
+              data.fixtures.vectors.invoices.create_multi_product.response.payment_url,
+              data.fixtures.vectors.invoices.legacy_without_products.response.payment_url,
+              data.fixtures.vectors.invoices.null_products.response.payment_url,
+            ]
+          '
+
+      - name: Build OPA policy bundle
+        run: opa build -b policies -o "${RUNNER_TEMP}/paymos-bundle.tar.gz"
+
+      - name: Lint Rego policies and tests with Regal
+        run: regal lint policies tests
