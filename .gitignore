@@ -1,0 +1,6 @@
+*.tar.gz
+bundle.tar.gz
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
